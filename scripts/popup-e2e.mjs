@@ -12,7 +12,8 @@ import { readFileSync, readdirSync } from 'fs';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { hexToBytes, isValidAddress, addressToScriptPublicKey } from '../src/lib/keryx.js';
 import { openRequest, sealResponse, toHex } from '../src/lib/private.js';
-import { H14_ACTIVATION_DAA, H15_ACTIVATION_DAA } from '../src/lib/models.js';
+import { H14_ACTIVATION_DAA, H15_ACTIVATION_DAA, H18_ACTIVATION_DAA, getModel } from '../src/lib/models.js';
+import { encodeDecision, parseOptions } from '../src/lib/decision.js';
 
 const dom = new JSDOM('<!DOCTYPE html><html><body><div id="app"></div></body></html>', {
   url: 'chrome-extension://test/popup.html',
@@ -103,6 +104,8 @@ const DEFAULT_MODEL_ID = '399984045600f7d58d1b2cf01e6a4bf466fa15c7ac31bd0dd1a71e
 const MINER_PUB = '22'.repeat(32);
 const MOCK_CAPABILITIES = [
   { model: 'gemma-4-12b-abliterated', model_id_hex: DEFAULT_MODEL_ID, miner_count: 3, miner_pubkeys: [MINER_PUB] },
+  { model: 'gemma-4-26b-a4b', model_id_hex: getModel('gemma-4-26b-a4b').idHex, miner_count: 1, miner_pubkeys: [MINER_PUB] },
+  { model: 'kev-4b', model_id_hex: getModel('kev-4b').idHex, miner_count: 2, miner_pubkeys: [MINER_PUB] },
 ];
 const MOCK_INFERENCES = [
   { tx_id: 'cd'.repeat(32), model: 'glm-4-9b-0414', prompt: 'Answered question', max_tokens: 128,
@@ -605,6 +608,92 @@ check('15aj', 'the schedule-2 answer opens and shows its text only (token-id tra
 check('15ak', 'the schedule-1 request from before H15 still shows its answer',
   byId('inf-mine').textContent.includes('The secret answer.'));
 mockInferenceResult = null;
+
+// --- H18: eight new tiers; the two lowest serve decision models, which take a
+// question with options (max_tokens 0) and answer with a score per option ---
+mockDaa = H18_ACTIVATION_DAA + 5000;
+mockTxId = 'e2e2'.repeat(16);
+const KEV_ID = getModel('kev-4b').idHex;
+const GEMMA_MOE_ID = getModel('gemma-4-26b-a4b').idHex;
+mockProviders = {
+  virtual_daa_score: mockDaa,
+  window_daa: 18000,
+  cohort: [provider(PUB_A, KEV_ID, 0), provider(PUB_B, KEV_ID, 0), provider(PUB_C, GEMMA_MOE_ID, 2)],
+  window: [],
+};
+const setField = (id, v, event = 'input') => { byId(id).value = v; fire(byId(id), event); };
+const openBy = (payloadHex, sk) => { try { return openRequest(hexToBytes(payloadHex), sk); } catch { return null; } };
+await reopenInference();
+await until(() => modelOptions().length === 8, 20);
+check('15al', 'from H18: the 8 new models, none of the old ones, the new mid tier as default',
+  modelOptions().join() === 'kev-4b,glide-9b,gemma-4-26b-a4b,inkling-2-mini,qwen3.8-27b-turbo,ling-3.2-air,glm-5.3-flash,deepseek-v4.1-flash' &&
+  byId('inf-model').value === 'gemma-4-26b-a4b' && byId('inf-model').selectedOptions[0].textContent.endsWith('· 1.5 KRX') &&
+  byId('inf-decision').style.display === 'none' && byId('inf-tokens').style.display === '');
+await until(() => byId('inf-miners')?.textContent.includes('1 active miners'), 20);
+setField('inf-prompt', 'An H18 prompt');
+await sleep(50);
+broadcastBody = null;
+byId('inf-submit').click();
+await until(() => byId('inf-status')?.className === 'success-box', 30);
+check('15am', 'a text request to an H18 model seals the plain prompt with its max tokens',
+  broadcastBody?.payload?.startsWith(GEMMA_MOE_ID) && openBy(broadcastBody.payload, ESCROW_SK[2])?.prompt === 'An H18 prompt' &&
+  new DataView(hexToBytes(broadcastBody.payload).buffer).getUint32(32, true) === 256);
+mockTxId = 'e2e3'.repeat(16);
+setField('inf-model', 'kev-4b', 'change');
+setField('inf-prompt', 'Which queue?');
+await sleep(50);
+check('15an', 'a decision model swaps max tokens for the decision inputs (yes/no needs no options)',
+  byId('inf-decision').style.display === '' && byId('inf-tokens').style.display === 'none' &&
+  byId('inf-options').parentElement.style.display === 'none' && !byId('inf-submit').disabled &&
+  byId('inf-decision-hint').textContent.includes('Kev-4B is a decision model') &&
+  byId('inf-total').textContent.includes('Total: 0.8 KRX (0.5 reward + 0.3 fee)'));
+setField('inf-kind', 'choice', 'change');
+setField('inf-options', 'billing: invoices');
+await sleep(50);
+const oneOption = byId('inf-options').parentElement.style.display === '' && byId('inf-submit').disabled;
+setField('inf-options', 'billing: invoices\nsupport\nspam');
+setField('inf-state', 'x'.repeat(33000));
+await sleep(50);
+const longState = byId('inf-context').style.display === '' && byId('inf-context').textContent.includes('This decision may not fit the 32,768-token context of Kev-4B');
+setField('inf-state', 'Subject: refund');
+await sleep(50);
+check('15ao', 'a choice needs two options; a long context warns, a short one does not',
+  oneOption && longState && byId('inf-context').style.display === 'none' && !byId('inf-submit').disabled);
+broadcastBody = null;
+byId('inf-status').style.display = 'none';
+byId('inf-status').className = '';
+byId('inf-submit').click();
+await until(() => byId('inf-status')?.className === 'success-box', 30);
+const kevPayload = broadcastBody?.payload ?? '';
+const kevMiner = openBy(kevPayload, ESCROW_SK[1]);
+check('15ap', 'the decision is sealed to Kev-4B\'s miners as a KXDQ request with max_tokens 0 at its flat price',
+  kevPayload.startsWith(KEV_ID) && new DataView(hexToBytes(kevPayload).buffer).getUint32(32, true) === 0 &&
+  broadcastBody?.outputs?.[1]?.amount === 50000000 && openBy(kevPayload, ESCROW_SK[2]) === null &&
+  kevMiner?.prompt === new TextDecoder().decode(encodeDecision({ kind: 'choice', state: 'Subject: refund',
+    instructions: 'Which queue?', options: parseOptions('choice', 'billing: invoices\nsupport\nspam') })) &&
+  byId('inf-options').value === '' && byId('inf-state').value === '');
+const ownDecision = () => [...byId('inf-mine').querySelectorAll('.inf-item')].find((n) => n.textContent.includes('Which queue?'));
+await until(() => !!ownDecision(), 20);
+check('15aq', 'while pending, the request lists the question and its options',
+  ownDecision()?.textContent.includes('• billing: invoices') && ownDecision()?.textContent.includes('⏳ PENDING'));
+/** A miner's sealed plaintext: KXDA, then the stage-2 trailer with no token ids. */
+const decisionAnswer = (scores) => {
+  const kxda = new Uint8Array(5 + 8 * scores.length);
+  const dv = new DataView(kxda.buffer);
+  kxda.set([0x4b, 0x58, 0x44, 0x41, scores.length]);
+  scores.forEach((v, i) => { dv.setUint32(5 + 4 * i, 40 + i, true); dv.setFloat32(5 + 4 * (scores.length + i), v, true); });
+  return new Uint8Array([...kxda, 0, 0, 0, 0, ...new TextEncoder().encode('KXTK')]);
+};
+const answerFrom = (sk, pub, scores) => ({ responder_pubkey: pub, response_length: 0,
+  body: toHex(sealResponse(openBy(kevPayload, sk).responseKey, mockTxId, pub, decisionAnswer(scores))) });
+mockInferenceResult = { tx_id: mockTxId, status: 'completed', sealed: true, sealed_recipients: 2,
+  sealed_responses: [answerFrom(ESCROW_SK[0], PUB_A, [1, 2]), answerFrom(ESCROW_SK[1], PUB_B, [3.5, 0.125, -1.25])] };
+await until(() => ownDecision()?.textContent.includes('RESPONDED'), 30);
+check('15ar', 'the answer shows the verdict and each option\'s probability (an answer over the wrong options is skipped)',
+  ownDecision()?.querySelector('.inf-result-text')?.textContent ===
+    'billing: invoices (95.9%)\n\n→  95.9%  billing: invoices\n    3.3%  support\n    0.8%  spam');
+mockInferenceResult = null;
+
 // Right before the gate nothing may be sent: a request could land on either side of it.
 mockDaa = H14_ACTIVATION_DAA - 100;
 await reopenInference();

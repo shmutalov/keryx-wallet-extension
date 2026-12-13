@@ -13,6 +13,7 @@ import { schnorr } from '@noble/curves/secp256k1.js';
 import { deriveWallet, addressToScriptPublicKey, hexToBytes } from '../src/lib/keryx.js';
 import { transactionSigningHash, signTxJson, personalMessageHash, MIN_FEE_SOMPI } from '../src/lib/tx.js';
 import { createVault } from '../src/lib/vault.js';
+import { H18_ACTIVATION_DAA } from '../src/lib/models.js';
 
 const bundle = (name) => readFileSync(new URL(`../extension/${name}`, import.meta.url), 'utf8');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -339,7 +340,7 @@ const MOCK_UTXOS = [
 ];
 
 /** Boot extension/approval.js in a fresh DOM for one pending request. */
-function bootApproval({ id, request, unlocked, connected = CONNECTED }) {
+function bootApproval({ id, request, unlocked, connected = CONNECTED, daa = 1000 }) {
   const local = { krx_sess: VAULT_RECORD, krx_connected: connected };
   const session = { krx_pending: { [id]: request } };
   if (unlocked) session.krx_unlocked = { store: STORE, rawKeyHex: 'ab'.repeat(32), lastActive: Date.now() };
@@ -355,7 +356,7 @@ function bootApproval({ id, request, unlocked, connected = CONNECTED }) {
   globalThis.fetch = async (url, init) => {
     const u = String(url);
     if (u.includes('/utxos?')) return new Response(JSON.stringify(MOCK_UTXOS), { status: 200 });
-    if (u.endsWith('/info')) return new Response(JSON.stringify({ last_daa_score: 1000 }), { status: 200 });
+    if (u.endsWith('/info')) return new Response(JSON.stringify({ last_daa_score: daa }), { status: 200 });
     if (u.endsWith('/broadcast')) {
       broadcasts.push(JSON.parse(init.body));
       return new Response(JSON.stringify({ transaction_id: 'approved-tx-1' }), { status: 200 });
@@ -538,6 +539,26 @@ function bootApproval({ id, request, unlocked, connected = CONNECTED }) {
   ctx.byId('reject-btn').click();
   await until(() => ctx.results.length > 0, 20, 100);
   check('dismissing reports the validation error', /Invalid request/.test(ctx.results[0]?.error ?? ''));
+}
+
+// --- AI inference: only text models of the live lineup are offered to sites ---
+{
+  const inference = async (id, params) => {
+    const ctx = bootApproval({ id, unlocked: true, daa: H18_ACTIVATION_DAA + 5000, request: {
+      id, origin: DAPP, tabId: 7, method: 'krx_submitInference', type: 'inference', params, createdAt: Date.now(), winId: 1,
+    } });
+    await until(() => ctx.byId('reject-btn'), 20, 100);
+    return { offered: !!ctx.byId('approve-btn'), text: ctx.dom.window.document.body.textContent };
+  };
+  const ok = await inference('REQ7', { model: 'gemma-4-26b-a4b', prompt: 'What is Keryx?' });
+  check('an H18 text model is offered at its flat price (1.5 + 0.3 fee)',
+    ok.offered && ok.text.includes('Gemma-4-26B-A4B') && ok.text.includes('1.8 KRX'));
+  const old = await inference('REQ8', { model: 'gemma-4-12b-abliterated', prompt: 'What is Keryx?' });
+  check('a model replaced at H18 is refused, naming the ones served',
+    !old.offered && old.text.includes('does not serve gemma-4-12B') && old.text.includes('gemma-4-26b-a4b, inkling-2-mini'));
+  const dec = await inference('REQ9', { model: 'kev-4b', prompt: 'What is Keryx?' });
+  check('a decision model is refused: a plain prompt to it would lose the reward',
+    !dec.offered && dec.text.includes('Kev-4B only answers decisions') && !dec.text.includes('glide-9b'));
 }
 
 // ================= 5. popup Settings: connected sites =================

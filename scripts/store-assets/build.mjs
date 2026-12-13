@@ -16,7 +16,7 @@ import { extname, join, normalize } from 'path';
 import { fileURLToPath } from 'url';
 import { crc32, deflateSync, inflateSync } from 'zlib';
 import { addressToScriptPublicKey, deriveWallet } from '../../src/lib/keryx.js';
-import { selectableModels, H15_ACTIVATION_DAA } from '../../src/lib/models.js';
+import { selectableModels, H18_ACTIVATION_DAA } from '../../src/lib/models.js';
 import { CAPTIONS, PROMPTS, SCENES } from './captions.js';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -29,7 +29,7 @@ const OUT = join(ROOT, 'docs', 'store-assets');
 const DEMO_MNEMONIC = 'legal winner thank year wave sausage worth useful legal winner thank yellow';
 const mining = deriveWallet(DEMO_MNEMONIC, 0);
 const payee = deriveWallet(DEMO_MNEMONIC, 7).address; // the demo dApp's payment address
-const DAA = H15_ACTIVATION_DAA + 1_200_000;
+const DAA = H18_ACTIVATION_DAA + 1_200_000;
 const DEMO_ORIGIN = 'https://dapp.example';
 
 let seed = 20261030; // deterministic "random" amounts, so re-runs give the same images
@@ -55,7 +55,7 @@ const history = [
 ].map(({ amount, spend }, i) => ({
   tx_id: hex64(), amount_sompi: amount, is_spend: spend, daa_score: DAA - i * 900, block_hash: hex64(),
 }));
-const minerCounts = [26, 21, 11, 11, 9];
+const minerCounts = [32, 22, 21, 9, 14, 6, 2, 1];
 const config = {
   version: JSON.parse(readFileSync(join(ROOT, 'manifest.json'), 'utf8')).version,
   daa: DAA,
@@ -65,8 +65,8 @@ const config = {
   utxos,
   history,
   txCount: 1284,
-  capabilities: selectableModels(true).map((m, i) => ({
-    model: m.key, model_id_hex: m.idHex, miner_count: minerCounts[i] ?? 5, last_seen_daa: DAA - 20,
+  capabilities: selectableModels(DAA).map((m, i) => ({
+    model: m.key, model_id_hex: m.idHex, miner_count: minerCounts[i], last_seen_daa: DAA - 20,
   })),
   captions: CAPTIONS,
   prompts: PROMPTS,

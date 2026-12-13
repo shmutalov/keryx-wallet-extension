@@ -39,7 +39,8 @@
 //
 // From H15 (stage-2 traces) the sealed answer plaintext is `text ‖ token ids
 // (u32le) ‖ count (u32le) ‖ "KXTK"` (keryx-node verifiable-inference/src/
-// answer.rs); openResponse returns the text only.
+// answer.rs); openResponse returns the text only. An H18 decision answer
+// (decision.js) carries the same trailer, with no ids, after its KXDA bytes.
 
 import { chacha20poly1305 } from '@noble/ciphers/chacha.js';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
@@ -247,7 +248,8 @@ export function isSealed(bytes) {
 }
 
 /**
- * Requester side: the AiRequest payload (hex) carrying `prompt` sealed to
+ * Requester side: the AiRequest payload (hex) carrying `prompt` (text, or the
+ * bytes of a decision request) sealed to
  * `recipientsHex` (escrow keys, any order) under key `schedule`. `secret`
  * comes from deriveRequestSecret.
  */
@@ -327,11 +329,12 @@ export function answerText(plain) {
 }
 
 /**
- * Requester side: the answer text a responder sealed for request
- * `requestIdHex` (the AiRequest tx id). Throws when the body does not open —
- * a responder that could not read the request answers with a plaintext note.
+ * Requester side: the answer bytes a responder sealed for request
+ * `requestIdHex` (the AiRequest tx id), without the token-id trailer. Throws
+ * when the body does not open — a responder that could not read the request
+ * answers with a plaintext note.
  */
-export function openResponse(secret, schedule, requestIdHex, responderHex, body) {
+export function openResponseBytes(secret, schedule, requestIdHex, responderHex, body) {
   if (!hasMagic(body) || body.length < RESPONSE_HEADER_LEN + TAG_LEN) throw new Error('Not a private-inference envelope');
   if (body[4] !== PRIVATE_VERSION) throw new Error('Unsupported envelope version');
   const responder = hexBytes(responderHex, 32);
@@ -339,8 +342,12 @@ export function openResponse(secret, schedule, requestIdHex, responderHex, body)
   const key = responseKey(schedule, shared, rootKeyOf(secret, schedule), responder);
   const aad = concat(hexBytes(requestIdHex, 32), responder);
   const nonce = body.subarray(PRIVATE_MAGIC.length + 1, RESPONSE_HEADER_LEN);
-  const plain = chacha20poly1305(key, nonce, aad).decrypt(body.subarray(RESPONSE_HEADER_LEN));
-  return new TextDecoder().decode(answerText(plain));
+  return answerText(chacha20poly1305(key, nonce, aad).decrypt(body.subarray(RESPONSE_HEADER_LEN)));
+}
+
+/** openResponseBytes, as the text of a generated answer. */
+export function openResponse(...args) {
+  return new TextDecoder().decode(openResponseBytes(...args));
 }
 
 // --- responder side (what a tier miner does) — used by the test suites ----------

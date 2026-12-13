@@ -8,10 +8,15 @@
 // that predate schedule 2 cannot open it; H15 makes them upgrade). A sealed
 // request is recorded per account with its schedule (requests.js) so its
 // answer can be opened whenever the popup is next open.
+//
+// From H18 the two lowest tiers serve decision models: such a request seals a
+// structured question (decision.js) in place of the prompt, with max_tokens 0,
+// and its answer is a score per option.
 
 import { api } from './api.js';
 import { buildInferencePayload, buildInferenceTx, selectInferenceUtxos } from './tx.js';
-import { getModel, isH14Active, isH15Active, H14_ACTIVATION_DAA } from './models.js';
+import { decisionScores, encodeDecision } from './decision.js';
+import { getModel, isH14Active, isH15Active, selectableModels, H14_ACTIVATION_DAA } from './models.js';
 import {
   cohortSeed,
   deriveRequestSecret,
@@ -20,6 +25,7 @@ import {
   KEY_SCHEDULE_V2,
   maxRequestPayloadLen,
   openResponse,
+  openResponseBytes,
   sealRecipients,
   sealRequest,
   toHex,
@@ -65,13 +71,23 @@ async function providersOf(model) {
 /**
  * Build, sign and broadcast an AiRequest for the active account. `sealed`
  * is the era the caller priced the request for; if the network has crossed
- * the H14 gate since, nothing is sent (the reward rules differ).
+ * the H14 gate since, nothing is sent (the reward rules differ). Nor is it
+ * when the network no longer serves the model: such a request is invalid.
+ *
+ * A decision model takes `decision` ({ kind, state, options }, see
+ * decision.js) with `prompt` as the question; `maxTokens` is then ignored.
  *
  * @returns {Promise<{ txId: string, sealed: boolean, recipients: number }>}
  */
-export async function submitInference({ wallet, modelKey, prompt, maxTokens, rewardSompi, feeSompi, sealed, origin, onStep = () => {} }) {
+export async function submitInference({ wallet, modelKey, prompt, decision, maxTokens, rewardSompi, feeSompi, sealed, origin, onStep = () => {} }) {
   const model = getModel(modelKey);
   if (!model) throw new Error(`Unknown model: ${modelKey}`);
+  // Sending either kind of request to the other kind of model loses the reward.
+  if (!!decision !== !!model.decision) {
+    throw new Error(model.decision ? `${model.name} only answers decisions` : `${model.name} does not answer decisions`);
+  }
+  const message = decision ? encodeDecision({ ...decision, instructions: prompt }) : prompt;
+  if (decision) maxTokens = 0;
   onStep('utxos');
   const [utxos, info] = await Promise.all([api.utxos(wallet.address, 400), api.info()]);
   const daa = info?.last_daa_score ?? 0;
@@ -81,6 +97,9 @@ export async function submitInference({ wallet, modelKey, prompt, maxTokens, rew
   }
   if ((era === 'sealed') !== sealed) {
     throw new Error('The H14 network upgrade just activated and changed inference pricing — nothing has been sent. Review the new cost and submit again.');
+  }
+  if (!selectableModels(daa).includes(model)) {
+    throw new Error(`The network does not serve ${model.name} — nothing has been sent. Pick another model.`);
   }
   const selected = selectInferenceUtxos({ utxos, feeSompi, rewardSompi, currentDaaScore: daa });
   const build = (payloadHex) => buildInferenceTx({
@@ -119,7 +138,7 @@ export async function submitInference({ wallet, modelKey, prompt, maxTokens, rew
       maxTokens,
       rewardSompi,
       priorityFeeSompi: feeSompi,
-      prompt,
+      prompt: message,
       recipientsHex,
       secret,
       schedule,
@@ -149,6 +168,7 @@ export async function submitInference({ wallet, modelKey, prompt, maxTokens, rew
         feeSompi,
         recipients: recipientsHex.length,
         prompt,
+        ...(decision ? { decision } : {}),
         sentAt: Date.now(),
         ...(origin ? { origin } : {}),
         status: 'pending',
@@ -166,8 +186,8 @@ export async function submitInference({ wallet, modelKey, prompt, maxTokens, rew
  * Look for the answer to one of this wallet's sealed requests. Every
  * recipient miner answers, each sealing under its own key; the first body
  * that opens wins. A body that does not open is a miner's plaintext note that
- * it could not read the request. Returns the record patch, or null while
- * still waiting.
+ * it could not read the request. Returns the record patch (a decision's
+ * carries `scores` in place of `answer`), or null while still waiting.
  */
 export async function checkAnswer(wallet, record) {
   let res;
@@ -188,8 +208,15 @@ export async function checkAnswer(wallet, record) {
       continue;
     }
     try {
-      const answer = openResponse(secret, schedule, record.id, r.responder_pubkey, body);
-      return { status: 'answered', answer, responder: r.responder_pubkey, answeredAt: Date.now(), responses: responses.length };
+      const args = [secret, schedule, record.id, r.responder_pubkey, body];
+      const result = record.decision
+        ? { scores: decisionScores(openResponseBytes(...args), record.decision.options.length) }
+        : { answer: openResponse(...args) };
+      if (result.scores === null) {
+        note = 'a decision answer that does not match the request';
+        continue;
+      }
+      return { status: 'answered', ...result, responder: r.responder_pubkey, answeredAt: Date.now(), responses: responses.length };
     } catch {
       note = new TextDecoder().decode(body).slice(0, 300);
     }

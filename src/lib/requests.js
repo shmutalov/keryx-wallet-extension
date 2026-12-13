@@ -11,9 +11,11 @@
 //
 // Record: { id (request tx id), seed (hex, 36 B), schedule (key schedule 1|2;
 //   absent on v0.7.0 records, which are all 1), model (key), maxTokens,
-//   rewardSompi, feeSompi, recipients (count), prompt, sentAt, origin?,
-//   status: 'pending'|'answered'|'failed', answer?, responder?, answeredAt?,
-//   responses?, note? (a responder's plaintext "could not open") }
+//   rewardSompi, feeSompi, recipients (count), prompt, decision? (an H18
+//   decision: { kind, state, options }, the question in prompt), sentAt,
+//   origin?, status: 'pending'|'answered'|'failed', answer? (text) or scores?
+//   (a decision's, one per option), responder?, answeredAt?, responses?,
+//   note? (a responder's plaintext "could not open") }
 
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';

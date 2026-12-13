@@ -35,8 +35,10 @@ import {
   selectableModels,
   H14_ACTIVATION_DAA,
   H15_ACTIVATION_DAA,
+  H18_ACTIVATION_DAA,
   safePromptBytes,
 } from '../src/lib/models.js';
+import { decisionScores, decisionText, encodeDecision, parseOptions, probabilities } from '../src/lib/decision.js';
 import {
   cohortSeed,
   cohortRank,
@@ -50,6 +52,7 @@ import {
   openOwnPrompt,
   openRequest,
   openResponse,
+  openResponseBytes,
   requestHeader,
   sealRecipients,
   sealRequest,
@@ -275,10 +278,19 @@ check('H14 reward is the flat model price, whatever max_tokens',
   inferenceRewardSompi('kimi-linear-48b', 256, true) === 250000000);
 check('Qwen3.6-27B is pre-H14 only, Qwen3.8-27B H14 only',
   throws(() => inferenceRewardSompi('qwen3.6-27b', 256, true)) && throws(() => inferenceRewardSompi('qwen3.8-27b', 256, false)));
-const tiersOf = (h14) => selectableModels(h14).map((m) => `${m.tier}:${m.key}`).join(',');
-check('lineups: 5 tiers each side of the gate, only tier 3 differs',
-  tiersOf(false) === '0:qwen3.5-9b-abliterated,1:glm-4-9b-0414,2:gemma-4-12b-abliterated,3:qwen3.6-27b,4:kimi-linear-48b' &&
-  tiersOf(true) === '0:qwen3.5-9b-abliterated,1:glm-4-9b-0414,2:gemma-4-12b-abliterated,3:qwen3.8-27b,4:kimi-linear-48b');
+const tiersOf = (daaScore) => selectableModels(daaScore).map((m) => `${m.tier}:${m.key}`).join(',');
+check('lineups: 5 tiers each side of the H14 gate, only tier 3 differs',
+  tiersOf(H14_ACTIVATION_DAA - 1) === '0:qwen3.5-9b-abliterated,1:glm-4-9b-0414,2:gemma-4-12b-abliterated,3:qwen3.6-27b,4:kimi-linear-48b' &&
+  tiersOf(H14_ACTIVATION_DAA) === '0:qwen3.5-9b-abliterated,1:glm-4-9b-0414,2:gemma-4-12b-abliterated,3:qwen3.8-27b,4:kimi-linear-48b' &&
+  tiersOf(H18_ACTIVATION_DAA - 1) === tiersOf(H14_ACTIVATION_DAA));
+// model id prefix and reward floor of each tier (keryx-node POM_TIERS_H18, INFERENCE_REWARD_MINIMUMS_H18)
+check('H18 lineup: 8 new tiers with their ids and flat prices, whatever max_tokens',
+  selectableModels(H18_ACTIVATION_DAA)
+    .map((m) => `${m.tier}:${m.key}:${m.idHex.slice(0, 8)}:${inferenceRewardSompi(m.key, 4096, true) / 1e8}`).join(',') ===
+  '0:kev-4b:d32575e6:0.5,1:glide-9b:d5a0880f:1,2:gemma-4-26b-a4b:01e32fef:1.5,3:inkling-2-mini:2a75de62:2,' +
+  '4:qwen3.8-27b-turbo:7b14b0b4:2.5,5:ling-3.2-air:750e12be:2.75,6:glm-5.3-flash:36607606:3,7:deepseek-v4.1-flash:5b58145d:4');
+check('H18 decision models are exactly tiers 0 and 1 (keryx-node DECISION_MODELS_H18)',
+  selectableModels(H18_ACTIVATION_DAA).filter((m) => m.decision).map((m) => m.tier).join() === '0,1');
 check('Qwen3.8-27B model id (keryx-node QWEN3_8_27B_MODEL_ID)',
   getModel('qwen3.8-27b').idHex === '73740b443bdc00afda5fa34eb9999d3fea77dcc3f6de238fab701394cdc96fb3');
 check('era: plaintext, then a no-send margin, then sealed at H14_ACTIVATION_DAA',
@@ -423,7 +435,48 @@ check('H15 context rule: safe prompt bytes = context floor − max_tokens − 51
   safePromptBytes(getModel('qwen3.5-9b-abliterated'), 4096) === 3584 &&
   safePromptBytes(getModel('kimi-linear-48b'), 256) === 32000 &&
   safePromptBytes(getModel('qwen3.5-9b-abliterated'), 8000) === 0 &&
+  safePromptBytes(getModel('kev-4b'), 0) === 32256 && // every H18 tier has the 32,768 floor
   safePromptBytes(getModel('mistral-7b-v0.3'), 256) === Infinity);
+
+// --- H18 decisions (keryx-node verifiable-inference/src/decision.rs); vectors printed by
+// that file's own encode()/probabilities() ---
+check('decision: yes/no request matches keryx-node', toHex(encodeDecision({
+  kind: 'yesno', state: 'Balance: 12 KRX', instructions: 'Pay the invoice? ✓', options: parseOptions('yesno', ''),
+})) === '4b58445101020f00000042616c616e63653a203132204b5258140000005061792074686520696e766f6963653f20e29c9302050066616c736500000400747275650000');
+check('decision: choice request matches keryx-node (optional descriptions, no state)', toHex(encodeDecision({
+  kind: 'choice', instructions: 'Which queue?',
+  options: parseOptions('choice', 'billing: invoices and refunds\n\n support \nspam：unsolicited'),
+})) === '4b5844510100000000000c00000057686963682071756575653f03070062696c6c696e671400696e766f6963657320616e6420726566756e64730700737570706f7274000004007370616d0b00756e736f6c696369746564');
+check('decision: score request matches keryx-node (levels keyed 1, 2, 3)', toHex(encodeDecision({
+  kind: 'score', state: 'обзор', instructions: 'How urgent?', options: parseOptions('score', 'can wait\ntoday\nnow'),
+})) === '4b58445101010a000000d0bed0b1d0b7d0bed1800b000000486f7720757267656e743f03010031080063616e20776169740100320500746f64617901003303006e6f77');
+check('decision: too few, too many, over-long or malformed options are refused',
+  throws(() => encodeDecision({ kind: 'choice', instructions: 'q', options: parseOptions('choice', 'only one') }), '2 to 255') &&
+  throws(() => encodeDecision({ kind: 'score', instructions: 'q', options: parseOptions('score', 'x\n'.repeat(256)) }), '2 to 255') &&
+  throws(() => encodeDecision({ kind: 'choice', instructions: 'q', options: parseOptions('choice', `a\n${'b'.repeat(65536)}`) }), 'too long') &&
+  throws(() => encodeDecision({ kind: 'yesno', instructions: 'q', options: parseOptions('choice', 'true\nfalse') }), 'Malformed'));
+const KXDA = '4b58444103390000003d000000460000000000a0bf000060400000003e'; // scores -1.25, 3.5, 0.125
+check('decision: answer scores match keryx-node; a wrong option count, magic or NaN is refused',
+  decisionScores(hexToBytes(KXDA), 3)?.join() === '-1.25,3.5,0.125' &&
+  decisionScores(hexToBytes(KXDA), 2) === null &&
+  decisionScores(hexToBytes(KXDA.replace('4b584441', '4b584451')), 3) === null &&
+  decisionScores(hexToBytes(KXDA.slice(0, -8) + '0000c07f'), 3) === null);
+check('decision: probabilities match keryx-node (softmax, temperature 1)',
+  probabilities([-1.25, 3.5, 0.125]).every((p, i) =>
+    Math.abs(p - [0.008296045288684505, 0.9588924590977445, 0.032811495613571][i]) < 1e-15));
+check('decision: the answer reads as a verdict and every option with its probability',
+  decisionText({ kind: 'choice', options: parseOptions('choice', 'a: first\nb\nc') }, [-1.25, 3.5, 0.125], {}) ===
+  'b (95.9%)\n\n    0.8%  a: first\n→  95.9%  b\n    3.3%  c');
+const decisionHex = sealRequest({
+  modelIdHex: getModel('kev-4b').idHex, maxTokens: 0, rewardSompi: 50000000, priorityFeeSompi: MIN_FEE_SOMPI,
+  prompt: encodeDecision({ kind: 'yesno', instructions: 'Pay?', options: parseOptions('yesno', '') }),
+  recipientsHex: ESCROW_PUB, secret: mySecret, schedule: KEY_SCHEDULE_V2,
+});
+check('decision: seals with max_tokens 0; the answer opens with the miner\'s empty token-id trailer stripped',
+  new DataView(hexToBytes(decisionHex).buffer).getUint32(32, true) === 0 &&
+  toHex(openResponseBytes(mySecret, KEY_SCHEDULE_V2, 'cd'.repeat(32), ESCROW_PUB[0], sealResponse(
+    openRequest(hexToBytes(decisionHex), ESCROW[0]).responseKey, 'cd'.repeat(32), ESCROW_PUB[0],
+    hexToBytes(`${KXDA}000000004b58544b`)))) === KXDA);
 
 // --- sealed AiRequest tx: inputs chosen first (the first seeds the cohort), order kept ---
 const flatReward = inferenceRewardSompi('gemma-4-12b-abliterated', 256, true);

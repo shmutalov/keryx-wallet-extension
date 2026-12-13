@@ -52,7 +52,7 @@ x-only key from `getPublicKey()`.
 
 ```js
 const txid = await window.keryx.submitInference({
-  model: 'glm-4-9b-0414',     // registry key of the current lineup
+  model: 'gemma-4-26b-a4b',   // registry key of the current lineup
   prompt: 'What is Keryx?',
   maxTokens: 256,             // 1..4096
   priorityFeeSompi: 30000000, // optional, floored at 0.3 KRX
@@ -80,10 +80,25 @@ land on either side of it).
 From the H15 hardfork (mainnet DAA 140,115,000) requests are sealed under key
 schedule 2, so no miner can read or pass off another miner's answer, and the
 approval window warns when the prompt may not fit the model's context with the
-requested `maxTokens` (8,192 tokens on tier 0, 32,768 above): such a request can go
-unanswered without any miner being penalized, and the reward is then lost. The
-request is not refused — byte length overstates tokens — so keep long prompts on
-tiers 1–4 or lower `maxTokens`.
+requested `maxTokens` (32,768 tokens): such a request can go unanswered without any
+miner being penalized, and the reward is then lost. The request is not refused —
+byte length overstates tokens — so shorten long prompts or lower `maxTokens`.
+
+**The H18 hardfork (mainnet DAA 171,205,000) replaced every model.** The keys of the
+older lineups are refused as invalid requests; `submitInference` accepts:
+
+| `model` | reward (KRX) |
+|---|---|
+| `gemma-4-26b-a4b` | 1.5 |
+| `inkling-2-mini` | 2.0 |
+| `qwen3.8-27b-turbo` | 2.5 |
+| `ling-3.2-air` | 2.75 |
+| `glm-5.3-flash` | 3.0 |
+| `deepseek-v4.1-flash` | 4.0 |
+
+The two lowest tiers, `kev-4b` and `glide-9b`, are decision models: they take a question
+with options instead of a prompt and are available only on the wallet's own AI
+Inference page. `submitInference` refuses them.
 
 ## `signTx` — arbitrary transactions, HTLC claim & refund
 

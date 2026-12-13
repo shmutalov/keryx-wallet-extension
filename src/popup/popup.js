@@ -22,10 +22,11 @@ import {
   getModelByIdHex,
   inferenceRewardSompi,
   modelPriceSompi,
+  lineupAt,
   isH15Active,
   safePromptBytes,
-  CONTEXT_FLOORS,
 } from '../lib/models.js';
+import { decisionText, encodeDecision, optionText, parseOptions } from '../lib/decision.js';
 import { submitInference, checkAnswer, inferenceEra } from '../lib/inference.js';
 import { loadRequests, updateRequest } from '../lib/requests.js';
 import {
@@ -641,10 +642,19 @@ const SUBMIT_STEPS = {
   broadcasting: 'status_broadcasting',
 };
 
+/** The default model's tier: the mid tier of every lineup. */
+const DEFAULT_TIER = 2;
+
+/** A sealed request's answer as text; a decision's is rendered from its scores. */
+function requestAnswer(r) {
+  return r.decision ? decisionText(r.decision, r.scores, { yes: t('inf_yes'), no: t('inf_no') }) : r.answer;
+}
+
 /**
  * AI inference: submit prompts on-chain (AiRequest) and watch the live feed.
  * From H14 prompts are sealed to the model's miners; this account's sealed
- * requests are listed with their decrypted answers.
+ * requests are listed with their decrypted answers. The H18 decision models
+ * take a question with options instead of a prompt.
  */
 function renderInference() {
   const acct = activeAccount();
@@ -656,7 +666,7 @@ function renderInference() {
   let challengesByPrefix = new Map();
   let busy = false;
   let era = null; // null until the first /info: 'plain' | 'switching' | 'sealed'
-  let h15 = false; // H15 live: the context rule applies (and requests seal under key schedule 2)
+  let daaScore = 0; // of the last /info: selects the model lineup and the H15 context rule
   let mine = []; // this account's sealed requests (requests.js), newest first
   let polling = false;
   const expanded = new Set(); // answers the user opened ("mine:<tx>" / "feed:<tx>")
@@ -670,12 +680,24 @@ function renderInference() {
   const promptInput = el('textarea', {
     id: 'inf-prompt', rows: '4', placeholder: t('inf_prompt_placeholder'),
   });
+  // Decision models only: the kind of answer, its options and the context it is asked over.
+  const decisionHint = el('p', { id: 'inf-decision-hint', class: 'hint', style: 'text-align:left;margin-top:6px;display:none' });
+  const kindSelect = el('select', { id: 'inf-kind', class: 'account-select' },
+    ...['yesno', 'choice', 'score'].map((k) => el('option', { value: k }, t(`inf_kind_${k}`))));
+  const optionsInput = el('textarea', { id: 'inf-options', rows: '3' });
+  const stateInput = el('textarea', { id: 'inf-state', rows: '2', placeholder: t('inf_state_placeholder') });
+  const optionsField = el('div', { class: 'field' }, el('span', { class: 'label' }, t('inf_options_label')), optionsInput);
+  const decisionBox = el('div', { id: 'inf-decision', style: 'margin-top:10px;display:none' },
+    el('div', { class: 'field' }, el('span', { class: 'label' }, t('inf_kind_label')), kindSelect),
+    optionsField,
+    el('div', { class: 'field' }, el('span', { class: 'label' }, t('inf_state_label')), stateInput));
   const charCount = el('span', { class: 'tx-count' }, t('inf_chars', '0'));
   const contextLine = el('div', { id: 'inf-context', class: 'hint', style: 'text-align:left;color:#ff8c00;display:none' });
   const tokensVal = el('span', { id: 'inf-tokens-val', style: 'color:var(--mx-bright)' }, '256');
   const tokensSlider = el('input', {
     id: 'inf-tokens', type: 'range', min: '64', max: '4096', step: '64', value: '256',
   });
+  const tokensLabel = el('span', { class: 'tx-count', style: 'white-space:nowrap' }, t('inf_max_tokens_prefix'), tokensVal);
   const feeInput = el('input', {
     id: 'inf-fee', type: 'text', inputmode: 'decimal', value: '0.3',
     autocomplete: 'off', spellcheck: 'false',
@@ -695,7 +717,13 @@ function renderInference() {
 
   const toSompi = (v) => parseKRX((v || '0').trim().replace(',', '.'));
   const feeSompi = () => Math.max(MIN_FEE_SOMPI, toSompi(feeInput.value) || 0);
-  const maxTokens = () => Number(tokensSlider.value);
+  const isDecision = () => !!getModel(modelSelect.value)?.decision;
+  const decision = () => ({
+    kind: kindSelect.value,
+    state: stateInput.value.trim(),
+    options: parseOptions(kindSelect.value, optionsInput.value),
+  });
+  const maxTokens = () => (isDecision() ? 0 : Number(tokensSlider.value)); // a decision generates nothing
   const rewardSompi = () => inferenceRewardSompi(modelSelect.value, maxTokens(), sealed());
   const totalSompi = () => rewardSompi() + feeSompi();
   // Before H14 the whole payload is capped at 4 KiB; a sealed prompt shares
@@ -703,21 +731,42 @@ function renderInference() {
   const promptLimit = () => (sealed()
     ? maxPrivatePromptLen(MAX_PRIVATE_RECIPIENTS)
     : MAX_AI_REQUEST_PAYLOAD_LEN - AI_REQUEST_HEADER_LEN);
-  const promptBytes = () => new TextEncoder().encode(promptInput.value.trim()).length;
+  /** Bytes to seal; null while a decision's options are missing or malformed. */
+  const promptBytes = () => {
+    const prompt = promptInput.value.trim();
+    if (!isDecision()) return new TextEncoder().encode(prompt).length;
+    try {
+      return encodeDecision({ ...decision(), instructions: prompt }).length;
+    } catch {
+      return null;
+    }
+  };
 
-  /** (Re)build the model picker for the current side of the H14 gate, keeping the selection. */
+  /** (Re)build the model picker for the network's current lineup, keeping the selection. */
   function fillModels() {
-    const previous = modelSelect.value || 'gemma-4-12b-abliterated';
-    const models = selectableModels(sealed());
+    const previous = getModel(modelSelect.value);
+    const models = selectableModels(daaScore);
     modelSelect.replaceChildren(...models.map((m) => {
       const price = formatKRX(modelPriceSompi(m, sealed()));
       return el('option', { value: m.key },
         `${m.label} · ${sealed() ? t('inf_flat_price', price) : t('inf_from_price', price)}`);
     }));
-    // Tier 3 changes model at H14: keep the user on the same tier.
-    const prevTier = getModel(previous)?.tier;
-    const keep = models.find((m) => m.key === previous) ?? models.find((m) => m.tier === prevTier);
-    modelSelect.value = keep?.key ?? 'gemma-4-12b-abliterated';
+    // A model the upgrade replaced: keep the user on the same tier.
+    const keep = models.includes(previous) ? previous : models.find((m) => m.tier === (previous?.tier ?? DEFAULT_TIER));
+    modelSelect.value = keep.key;
+    showInputs();
+  }
+
+  /** Show the inputs the selected model takes: a prompt and max tokens, or a decision. */
+  function showInputs() {
+    const on = isDecision();
+    const kind = kindSelect.value;
+    decisionBox.style.display = decisionHint.style.display = on ? '' : 'none';
+    optionsField.style.display = kind === 'yesno' ? 'none' : '';
+    if (kind !== 'yesno') optionsInput.placeholder = t(`inf_options_${kind}`);
+    if (on) decisionHint.textContent = t('inf_decision_hint', getModel(modelSelect.value).name);
+    promptInput.placeholder = t(on ? 'inf_question_placeholder' : 'inf_prompt_placeholder');
+    tokensLabel.style.display = tokensSlider.style.display = on ? 'none' : '';
   }
 
   function minerInfo() {
@@ -753,7 +802,8 @@ function renderInference() {
   function validate() {
     const { count } = minerInfo();
     const funded = era === null || availableSompi === null || availableSompi > totalSompi();
-    const fits = promptBytes() <= promptLimit();
+    const bytes = promptBytes();
+    const fits = bytes === null || bytes <= promptLimit();
     charCount.textContent = fits
       ? t('inf_chars', promptInput.value.length)
       : t('inf_too_long', promptLimit().toLocaleString('en-US'));
@@ -762,20 +812,31 @@ function renderInference() {
     // lapse unanswered. Bytes overstate tokens, so warn rather than block.
     const model = getModel(modelSelect.value);
     const safe = safePromptBytes(model, maxTokens());
-    const risky = h15 && fits && promptBytes() > safe;
+    const risky = isH15Active(daaScore) && fits && bytes > safe;
     contextLine.style.display = risky ? '' : 'none';
     if (risky) {
-      contextLine.textContent = t('inf_context_warn', model.name,
-        CONTEXT_FLOORS[model.tier].toLocaleString('en-US'), maxTokens(), safe.toLocaleString('en-US'));
+      const floor = model.contextFloor.toLocaleString('en-US');
+      contextLine.textContent = model.decision
+        ? t('inf_context_warn_decision', model.name, floor, safe.toLocaleString('en-US'))
+        : t('inf_context_warn', model.name, floor, maxTokens(), safe.toLocaleString('en-US'));
     }
     const ok = !busy && (era === 'plain' || era === 'sealed') && promptInput.value.trim().length > 0
-      && fits && funded && count !== 0;
+      && bytes !== null && fits && funded && count !== 0;
     if (ok) submit.removeAttribute('disabled');
     else submit.setAttribute('disabled', '');
     availLine.style.color = availableSompi !== null && !funded ? 'var(--mx-error)' : '';
   }
 
-  modelSelect.addEventListener('change', refreshEstimate);
+  modelSelect.addEventListener('change', () => {
+    showInputs();
+    refreshEstimate();
+  });
+  kindSelect.addEventListener('change', () => {
+    showInputs();
+    validate();
+  });
+  optionsInput.addEventListener('input', validate);
+  stateInput.addEventListener('input', validate);
   feeInput.addEventListener('input', refreshEstimate);
   tokensSlider.addEventListener('input', () => {
     tokensVal.textContent = tokensSlider.value;
@@ -792,7 +853,7 @@ function renderInference() {
     statusBox.style.display = '';
   }
 
-  /** Track the network's side of the H14 gate; the page reshapes once when it is crossed. */
+  /** Track the network's side of the hardfork gates; the page reshapes when one is crossed. */
   async function loadEra() {
     let info;
     try {
@@ -800,20 +861,20 @@ function renderInference() {
     } catch {
       return; // keep the last known era; submit re-checks it anyway
     }
-    const daa = info?.last_daa_score ?? 0;
-    if (isH15Active(daa) !== h15) {
-      h15 = isH15Active(daa);
-      validate();
+    const before = daaScore;
+    daaScore = info?.last_daa_score ?? 0;
+    const next = inferenceEra(daaScore);
+    const relined = lineupAt(daaScore) !== lineupAt(before);
+    if (next === era && !relined) {
+      if (isH15Active(daaScore) !== isH15Active(before)) validate();
+      return;
     }
-    const next = inferenceEra(daa);
-    if (next === era) return;
-    const crossed = (era === 'sealed') !== (next === 'sealed');
     era = next;
     eraBox.style.display = era === 'switching' ? '' : 'none';
     privacyLine.style.display = sealed() ? '' : 'none';
     footer.textContent = sealed() ? t('inf_footer_sealed') : t('inf_footer');
     feedNote.style.display = sealed() ? '' : 'none';
-    if (crossed || !modelSelect.options.length) fillModels();
+    if (relined || !modelSelect.options.length) fillModels();
     renderMine();
     refreshEstimate();
   }
@@ -830,6 +891,7 @@ function renderInference() {
         wallet,
         modelKey,
         prompt,
+        decision: isDecision() ? decision() : undefined,
         maxTokens: maxTokens(),
         rewardSompi: rewardSompi(),
         feeSompi: feeSompi(),
@@ -843,7 +905,7 @@ function renderInference() {
             res.txId)),
         el('div', { class: 'hint', style: 'text-align:left;margin-top:4px' },
           res.sealed ? t('inf_submitted_sealed_hint') : t('inf_submitted_hint')));
-      promptInput.value = '';
+      promptInput.value = optionsInput.value = stateInput.value = '';
       if (res.sealed) {
         mine = await loadRequests(wallet);
         renderMine();
@@ -895,7 +957,7 @@ function renderInference() {
           ? el('span', { class: 'badge badge-bad' }, t('badge_no_answer'))
           : el('span', { class: 'badge badge-pend' }, t('badge_pending'));
       const result = r.status === 'answered'
-        ? el('div', { class: 'inf-result' }, ...clampedText(r.answer, `mine:${r.id}`, expanded))
+        ? el('div', { class: 'inf-result' }, ...clampedText(requestAnswer(r), `mine:${r.id}`, expanded))
         : el('div', { class: 'inf-result' }, el('span', { class: 'hint' },
           r.status === 'failed'
             ? (r.note ? t('inf_failed_note', r.note) : t('inf_failed_timeout'))
@@ -907,6 +969,11 @@ function renderInference() {
           badge),
         r.origin ? el('div', { class: 'hint', style: 'text-align:left' }, t('inf_via_site', r.origin)) : null,
         el('div', { class: 'inf-prompt' }, r.prompt),
+        // Until it is answered (the answer lists them again) a decision shows its options.
+        r.decision && r.decision.kind !== 'yesno' && r.status !== 'answered'
+          ? el('div', { class: 'inf-prompt hint', style: 'text-align:left' },
+            r.decision.options.map((o) => `• ${optionText(r.decision.kind, o)}`).join('\n'))
+          : null,
         result);
     }));
   }
@@ -943,7 +1010,7 @@ function renderInference() {
     if (item.sealed) {
       // `result` is only the multihash of the sealed body, not an IPFS pin.
       const own = mine.find((m) => m.id === item.tx_id && m.status === 'answered');
-      if (own) box.replaceChildren(...clamp(own.answer));
+      if (own) box.replaceChildren(...clamp(requestAnswer(own)));
       else box.replaceChildren(el('span', { class: 'hint' }, t('inf_sealed_answer')));
     } else if (/^Qm/.test(r) && r.length === 46) {
       box.replaceChildren(el('span', { class: 'hint' }, t('inf_fetching')));
@@ -1038,15 +1105,17 @@ function renderInference() {
     ),
     el('div', { class: 'card' },
       el('div', { class: 'field' }, el('span', { class: 'label' }, t('label_model')), modelSelect),
-      minersLine
+      minersLine,
+      decisionHint
     ),
     el('div', { class: 'card' },
       el('div', { class: 'field' },
         el('span', { class: 'label' }, t('label_prompt')),
         promptInput),
       privacyLine,
+      decisionBox,
       el('div', { class: 'slider-row' },
-        el('span', { class: 'tx-count', style: 'white-space:nowrap' }, t('inf_max_tokens_prefix'), tokensVal),
+        tokensLabel,
         tokensSlider,
         charCount),
       contextLine,

@@ -210,7 +210,7 @@ Consensus now rejects that script in an AiRequest (`AiRequestInvalidEscrowScript
 The site also refused submissions while `last_daa_score < 92,550,000` (its
 "paused until the H12 activation" banner); H12 is past and the gate is inert.
 
-**Model registry** (hardcoded in the site bundle; H6 base price in KRX — for the H14 lineup and flat prices see *Private inference* below):
+**Model registry** (hardcoded in the site bundle; H6 base price in KRX — for the H14 lineup and flat prices see *Private inference* below, for the current one *Eight tiers and decision models — H18*):
 
 | key | model_id_hex | base |
 |---|---|---|
@@ -427,3 +427,63 @@ may come from a miner the ledger does not credit — its text is still a recipie
 answer. keryx-labs.com now waits up to 5 s after the first answer opens (unless
 every recipient has answered) and shows the text most opened answers agree on; this
 wallet shows the first answer that opens.
+
+## Holder-reward probation — H17 (keryx-node v1.6.8, verified 2026-12-13)
+
+**Mainnet DAA 153,085,000** (testnet 1). Node-only: the holder-reward bracket of a
+payout address that just started (or resumed) producing follows its recent
+production, so rotating addresses no longer helps. Nothing a wallet builds or reads
+changed. Nodes older than 1.6.8 are dropped once it is active.
+
+## Eight tiers and decision models — H18 (keryx-node v1.6.9, verified 2026-12-13)
+
+keryx-node `h18_activation` (**mainnet DAA 171,205,000**, live: mainnet was at 177.98M
+on 2026-12-13; testnet 3,000). Nodes older than 1.6.9 are dropped once it is active.
+The envelope, key schedule 2, request identity, the reward vault, the response layout
+and `/ai/providers` are unchanged; the lineup and what two of its tiers accept are not.
+
+**Lineup** (`POM_TIERS_H18`, floors `INFERENCE_REWARD_MINIMUMS_H18`) — every model is
+replaced. A request to a pre-H18 model is invalid (its floor is `u64::MAX`), and one
+still open when the gate passed was dropped by the service ledger without an answer.
+
+| tier | key | model_id_hex | flat KRX | kind |
+|---|---|---|---|---|
+| 0 | kev-4b | d32575e61af49d71fa6c310f6d6befe1fe4ba9e384bc03a16181940e5ceb5251 | 0.5 | decisions |
+| 1 | glide-9b | d5a0880f9f329233f2e21dcf1dc9cc4381048003200961bb9c47cd67995f7181 | 1.0 | decisions |
+| 2 | gemma-4-26b-a4b | 01e32fef397f94ef3e0472720fad5a56dc3959529d104a354aaeb39b84e0b5f0 | 1.5 | text |
+| 3 | inkling-2-mini | 2a75de62c385b4e13408077f387d1c096188f64829e3cec431a928be5445ad8a | 2.0 | text |
+| 4 | qwen3.8-27b-turbo | 7b14b0b4aac301692a393d5c0746a8b73cc550d1fb5fde4aa99fe945bb267c15 | 2.5 | text |
+| 5 | ling-3.2-air | 750e12bed07fd6c4975f67067a8dfd3cc356b42a4ea70a7c3618f1baa9f82931 | 2.75 | text |
+| 6 | glm-5.3-flash | 3660760659df7f1726c047de0b305462dcd4b22911622c03beee10cd29469967 | 3.0 | text |
+| 7 | deepseek-v4.1-flash | 5b58145dacfc8565254f256ba00e9ee991d99958aeb133876768b13776ccbd75 | 4.0 | text |
+
+The context floor is 32,768 tokens on all eight (`CONTEXT_FLOORS_H18`).
+
+**Decision models** (`DECISION_MODELS_H18`, `verifiable-inference/src/decision.rs`;
+ported in `src/lib/decision.js`, vectors in `scripts/tx-unit.mjs` printed by the node's
+own code). Tiers 0 and 1 generate no text: they score the options of a typed question.
+Such a request **must** carry `max_tokens` 0 — consensus rejects any other value — and
+the sealed plaintext is, in place of a prompt (all ints LE):
+
+```
+"KXDQ" [version 01] [kind: 0 choice, 1 score, 2 yes/no]
+[state: u32 len + utf8] [instructions: u32 len + utf8]
+[n: 1..=255] n × { [key: u16 len + utf8] [description: u16 len + utf8] }
+```
+
+`instructions` is the question, `state` the context it is asked over (may be empty). A
+choice option needs a key, a score level a description (keryx-labs.com keys levels
+`"1"`, `"2"`, … lowest first), and a yes/no question has exactly the options `false`,
+`true`. A miner drops a malformed request unanswered — a plain prompt sent to these
+tiers loses the reward, so `submitInference` refuses the mismatch both ways.
+
+The sealed answer is `"KXDA" [n] n × [position: u32] n × [score: f32]`, followed by the
+stage-2 `KXTK` trailer with zero ids (strip it first). Scores come in option order; a
+softmax at temperature 1 gives the probabilities shown. Positions are trace data. The
+wallet skips an answer whose option count differs from the question's or whose scores
+are not finite. keryx-labs.com's `/infer` asks and reads decisions the same way
+(checked by reading its bundle).
+
+**Tier reserve.** The tier reward the low tiers do not earn funds the bonus of tiers
+5–7 instead of being burned (`getTierReserve`, served by keryx-labs.com as
+`GET /tier-reserve`). Not used by this wallet.

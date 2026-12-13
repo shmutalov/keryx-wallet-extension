@@ -28,7 +28,6 @@ import {
   selectableModels,
   isH15Active,
   safePromptBytes,
-  CONTEXT_FLOORS,
 } from '../lib/models.js';
 import { submitInference, inferenceEra } from '../lib/inference.js';
 import { api } from '../lib/api.js';
@@ -390,7 +389,7 @@ async function renderInference() {
   const fee = Math.max(MIN_FEE_SOMPI, feeRaw);
 
   // The price, the model lineup and plaintext-vs-sealed all depend on which
-  // side of the H14 gate the network is on.
+  // hardfork gates the network has passed.
   show(header(t('approval_inference_action')), el('div', { class: 'loading' }, t('common_loading')));
   let era;
   let daa;
@@ -404,8 +403,12 @@ async function renderInference() {
     return renderInvalid('The H14 network upgrade activates in about a minute — try again once it is live');
   }
   const sealed = era === 'sealed';
-  if (!selectableModels(sealed).includes(model)) {
-    return renderInvalid(`${model.name} is not served ${sealed ? 'since' : 'before'} the H14 network upgrade`);
+  const served = selectableModels(daa).filter((m) => !m.decision);
+  if (model.decision) {
+    return renderInvalid(`${model.name} only answers decisions, which sites cannot request — use one of: ${served.map((m) => m.key).join(', ')}`);
+  }
+  if (!served.includes(model)) {
+    return renderInvalid(`The network does not serve ${model.name} — use one of: ${served.map((m) => m.key).join(', ')}`);
   }
   const reward = inferenceRewardSompi(modelKey, maxTokens, sealed);
   // H15 context rule: a prompt that may overflow the tier's context floor can lapse unanswered.
@@ -427,7 +430,7 @@ async function renderInference() {
     sealed ? el('p', { id: 'inference-sealed', class: 'hint', style: 'text-align:left' }, t('approval_inference_sealed')) : null,
     risky
       ? el('p', { id: 'inference-context', class: 'hint', style: 'text-align:left;color:#ff8c00' },
-        t('inf_context_warn', model.name, CONTEXT_FLOORS[model.tier].toLocaleString('en-US'), maxTokens,
+        t('inf_context_warn', model.name, model.contextFloor.toLocaleString('en-US'), maxTokens,
           safe.toLocaleString('en-US')))
       : null,
     status,
